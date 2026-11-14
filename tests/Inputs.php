@@ -99,7 +99,7 @@ final class Inputs
                 }
                 return $s;
         }
-        throw new \InvalidArgumentException("unknown input $name");
+        throw new \ValueError("unknown input $name");
     }
 
     private static function prose(int $seed, int $size): string

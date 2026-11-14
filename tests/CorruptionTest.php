@@ -4,13 +4,13 @@ declare(strict_types=1);
 
 namespace Charm\Brotli\Tests;
 
-use Charm\Brotli\{Brotli, DecodeException};
+use Charm\Brotli\Brotli;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Damaged streams (fixed seeds): truncations and bit flips. The only allowed outcomes are DecodeException or a returned string;
- * a PHP warning or notice anywhere is a failure (the error handler below turns it into an exception that is not a DecodeException).
+ * Damaged streams (fixed seeds): truncations and bit flips. The only allowed outcomes are \UnexpectedValueException or a returned string;
+ * a PHP warning or notice anywhere is a failure (the error handler below turns it into an exception that is not a \UnexpectedValueException).
  */
 final class CorruptionTest extends TestCase
 {
@@ -81,7 +81,7 @@ final class CorruptionTest extends TestCase
             }
             try {
                 Brotli::decompress($s, 1 << 22);
-            } catch (DecodeException) {
+            } catch (\UnexpectedValueException) {
                 // refused: fine
             }
             $allowed++;
@@ -103,7 +103,7 @@ final class CorruptionTest extends TestCase
                 try {
                     $out = Brotli::decompress(substr($br, 0, $n));
                     $this->fail("stream $f cut to $n of " . strlen($br) . ' bytes decoded (to ' . strlen($out) . ' bytes)');
-                } catch (DecodeException) {
+                } catch (\UnexpectedValueException) {
                     $this->addToAssertionCount(1);
                 }
             }
@@ -120,7 +120,7 @@ final class CorruptionTest extends TestCase
             }
             try {
                 Brotli::decompress($s, 1 << 20);
-            } catch (DecodeException) {
+            } catch (\UnexpectedValueException) {
             }
         }
         $this->addToAssertionCount(1);
@@ -137,7 +137,7 @@ final class CorruptionTest extends TestCase
             Brotli::decompress("\x06");
             try {
                 Brotli::decompress("\xff");
-            } catch (DecodeException) {
+            } catch (\UnexpectedValueException) {
             }
             $cur = set_error_handler(static fn (): bool => false);
             restore_error_handler();

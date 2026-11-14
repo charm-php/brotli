@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Charm\Brotli\Tests;
 
-use Charm\Brotli\{Brotli, DecodeException};
+use Charm\Brotli\Brotli;
 use PHPUnit\Framework\TestCase;
 
 /** Streams built by hand: the corners of the format that the reference compressor rarely or never writes. */
@@ -50,27 +50,27 @@ final class DecompressTest extends TestCase
         try {
             Brotli::decompress(self::lastEmpty($b));
             $this->fail('accepted');
-        } catch (DecodeException $e) {
+        } catch (\UnexpectedValueException $e) {
             $this->assertStringContainsString('large-window', $e->getMessage());
         }
     }
 
     public function testEmptyInputIsInvalid(): void
     {
-        $this->expectException(DecodeException::class);
+        $this->expectException(\UnexpectedValueException::class);
         Brotli::decompress('');
     }
 
     public function testBytesAfterTheEndThrow(): void
     {
-        $this->expectException(DecodeException::class);
+        $this->expectException(\UnexpectedValueException::class);
         $this->expectExceptionMessageMatches('/after the end/');
         Brotli::decompress("\x06\x00");
     }
 
     public function testNonZeroPaddingAfterTheLastMetaBlockThrows(): void
     {
-        $this->expectException(DecodeException::class);
+        $this->expectException(\UnexpectedValueException::class);
         Brotli::decompress("\x86");
     }
 
@@ -113,7 +113,7 @@ final class DecompressTest extends TestCase
             try {
                 Brotli::decompress($s);
                 $this->fail("accepted: $name");
-            } catch (DecodeException) {
+            } catch (\UnexpectedValueException) {
                 $this->addToAssertionCount(1);
             }
         }
@@ -128,14 +128,14 @@ final class DecompressTest extends TestCase
 
     public function testUncompressedMetaBlockErrors(): void
     {
-        $this->expectException(DecodeException::class);
+        $this->expectException(\UnexpectedValueException::class);
         // MLEN 5 but only 3 bytes follow
         Brotli::decompress(self::stream()->put(0, 1)->put(0, 2)->put(4, 16)->put(1, 1)->raw('abc')->bytes());
     }
 
     public function testMlenWithZeroLastNibbleIsAnError(): void
     {
-        $this->expectException(DecodeException::class);
+        $this->expectException(\UnexpectedValueException::class);
         // MNIBBLES 5, MLEN - 1 = 0x00010 has a zero last nibble
         Brotli::decompress(self::stream()->put(0, 1)->put(1, 2)->put(0x00010, 20)->put(1, 1)->raw(str_repeat('a', 17))->bytes());
     }
@@ -238,7 +238,7 @@ final class DecompressTest extends TestCase
             try {
                 Brotli::decompress(self::metaBlock(4, $bad[$name])->bytes());
                 $this->fail("accepted: $name");
-            } catch (DecodeException) {
+            } catch (\UnexpectedValueException) {
                 $this->addToAssertionCount(1);
             }
         }

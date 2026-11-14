@@ -5,17 +5,19 @@ declare(strict_types=1);
 namespace Charm\Brotli\Internal;
 
 /**
- * The compressor. Internal: use Brotli::compress().
+ * The compressor. Internal: use Brotli::compress() or the Encoder class.
  *
- * One stream with WBITS 22. The input is cut into meta-blocks of at most 16 MiB. Each meta-block uses one block type per category,
- * one prefix code per category (NTREES 1), NPOSTFIX 0 and NDIRECT 0, with LZ77 commands from a greedy hash-chain match finder
- * (distance codes 0-3 use the last four distances). A meta-block that would not shrink is stored uncompressed.
+ * One stream with WBITS 22. The input is cut into meta-blocks of META bytes (1 MiB); flush() ends the current one early. Each meta-block
+ * uses one block type per category, one prefix code per category (NTREES 1), NPOSTFIX 0 and NDIRECT 0, with LZ77 commands from a greedy
+ * hash-chain match finder over that meta-block (distance codes 0-3 use the last four distances, which carry over between meta-blocks).
+ * A meta-block that would not shrink is stored uncompressed.
  *
  * @internal
  */
 final class Encoder
 {
-    private const META_MAX = 1 << 24;
+    /** Input bytes per meta-block. */
+    public const META = 1 << 20;
     private const WINDOW = (1 << 22) - 16;
     private const MAX_CHAIN = 24;
     private const MAX_MATCH = 1 << 24;
@@ -33,45 +35,109 @@ final class Encoder
     private string $buf = '';
     private int $acc = 0;
     private int $nacc = 0;
+    /** input not yet in a meta-block */
+    private string $pending = '';
+    private bool $started = false;
+    /** meta-block bits were written since the last flush (so a flush has something to complete) */
+    private bool $dirty = false;
+    /** @var array{dist: list<int>} */
+    private array $state = ['dist' => [16, 15, 11, 4]];
 
-    private function __construct()
+    public function __construct()
     {
     }
 
+    /** Compresses a whole input into one stream. */
     public static function encode(string $data): string
     {
         $e = new self();
-        $e->put(1, 1);
-        $e->put(5, 3); // WBITS 22
-        $n = \strlen($data);
-        $lastStored = false;
-        if ($n === 0) {
-            $e->put(3, 2); // ISLAST, ISLASTEMPTY
-            return $e->finish();
+        return $e->push($data) . $e->end();
+    }
+
+    private function start(): void
+    {
+        if (!$this->started) {
+            $this->started = true;
+            $this->put(1, 1);
+            $this->put(5, 3); // WBITS 22
         }
-        $state = ['dist' => [16, 15, 11, 4]];
-        for ($start = 0; $start < $n; $start += self::META_MAX) {
-            $end = \min($n, $start + self::META_MAX);
-            $isLast = $end === $n;
-            $sb = \strlen($e->buf);
-            $sa = $e->acc;
-            $sn = $e->nacc;
-            $saveState = $state;
-            $e->compressedBlock($data, $start, $end, $isLast, $state);
-            $size = \strlen($e->buf) - $sb + 1;
-            if ($size >= $end - $start + 4) {
-                $e->buf = \substr($e->buf, 0, $sb);
-                $e->acc = $sa;
-                $e->nacc = $sn;
-                $state = $saveState; // (distance ring: a stored block leaves it as it was)
-                $e->storedBlock($data, $start, $end);
-                $lastStored = $isLast;
+    }
+
+    /** Adds input; returns the bytes that became final. */
+    public function push(string $chunk): string
+    {
+        $this->pending .= $chunk;
+        while (\strlen($this->pending) > self::META) {
+            $this->block(\substr($this->pending, 0, self::META), false);
+            $this->pending = \substr($this->pending, self::META);
+        }
+        return $this->take();
+    }
+
+    /** Ends the current meta-block and byte-aligns (an empty metadata meta-block), so everything given so far can be decoded. */
+    public function flush(): string
+    {
+        if ($this->pending === '' && !$this->dirty) {
+            return '';
+        }
+        $this->start();
+        if ($this->pending !== '') {
+            $this->block($this->pending, false);
+            $this->pending = '';
+        }
+        $this->put(0, 1); // ISLAST
+        $this->put(3, 2); // MNIBBLES = 0 (metadata)
+        $this->put(0, 1); // reserved
+        $this->put(0, 2); // MSKIPBYTES = 0
+        $this->alignBytes();
+        $this->dirty = false;
+        return $this->take();
+    }
+
+    /** Ends the stream: the last meta-block and the final byte. */
+    public function end(): string
+    {
+        $this->start();
+        $data = $this->pending;
+        $this->pending = '';
+        if ($data === '') {
+            $this->put(3, 2); // ISLAST, ISLASTEMPTY
+        } else {
+            $this->block($data, true);
+        }
+        $this->alignBytes();
+        return $this->take();
+    }
+
+    /** The complete bytes written so far (the bits of a byte still being filled stay). */
+    private function take(): string
+    {
+        $b = $this->buf;
+        $this->buf = '';
+        return $b;
+    }
+
+    /** Writes one meta-block for $data: compressed, or stored when that is not smaller. */
+    private function block(string $data, bool $isLast): void
+    {
+        $this->start();
+        $this->dirty = true;
+        $sb = \strlen($this->buf);
+        $sa = $this->acc;
+        $sn = $this->nacc;
+        $saveState = $this->state;
+        $this->compressedBlock($data, 0, \strlen($data), $isLast, $this->state);
+        $size = \strlen($this->buf) - $sb + 1;
+        if ($size >= \strlen($data) + 4) {
+            $this->buf = \substr($this->buf, 0, $sb);
+            $this->acc = $sa;
+            $this->nacc = $sn;
+            $this->state = $saveState; // (distance ring: a stored block leaves it as it was)
+            $this->storedBlock($data, 0, \strlen($data));
+            if ($isLast) {
+                $this->put(3, 2); // ISLAST, ISLASTEMPTY
             }
         }
-        if ($lastStored) {
-            $e->put(3, 2); // ISLAST, ISLASTEMPTY
-        }
-        return $e->finish();
     }
 
     private function put(int $v, int $k): void
@@ -95,12 +161,6 @@ final class Encoder
         }
         $this->acc = 0;
         $this->nacc = 0;
-    }
-
-    private function finish(): string
-    {
-        $this->alignBytes();
-        return $this->buf;
     }
 
     private function putMlen(int $mlen): void

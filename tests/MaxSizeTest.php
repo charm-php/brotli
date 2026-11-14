@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Charm\Brotli\Tests;
 
-use Charm\Brotli\{Brotli, DecodeException};
+use Charm\Brotli\Brotli;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -46,7 +46,7 @@ final class MaxSizeTest extends TestCase
         if ($n === 0) {
             $this->markTestSkipped('nothing to be one byte short of');
         }
-        $this->expectException(DecodeException::class);
+        $this->expectException(\UnexpectedValueException::class);
         $this->expectExceptionMessageMatches('/limit/');
         Brotli::decompress(self::fixture($name), $n - 1);
     }
@@ -54,19 +54,19 @@ final class MaxSizeTest extends TestCase
     public function testZeroLimit(): void
     {
         $this->assertSame('', Brotli::decompress(self::fixture('q5-empty'), 0));
-        $this->expectException(DecodeException::class);
+        $this->expectException(\UnexpectedValueException::class);
         Brotli::decompress(self::fixture('q5-one'), 0);
     }
 
     public function testNegativeLimitIsAProgrammingError(): void
     {
-        $this->expectException(\InvalidArgumentException::class);
+        $this->expectException(\ValueError::class);
         Brotli::decompress(self::fixture('q5-one'), -1);
     }
 
     public function testNegativeLimitIsCheckedBeforeTheInput(): void
     {
-        $this->expectException(\InvalidArgumentException::class);
+        $this->expectException(\ValueError::class);
         Brotli::decompress('', -5);
     }
 
@@ -77,13 +77,13 @@ final class MaxSizeTest extends TestCase
         try {
             Brotli::decompress($b, 1000);
             $this->fail('accepted');
-        } catch (DecodeException $e) {
+        } catch (\UnexpectedValueException $e) {
             $this->assertStringContainsString('limit', $e->getMessage());
         }
         try {
             Brotli::decompress($b);
             $this->fail('accepted');
-        } catch (DecodeException $e) {
+        } catch (\UnexpectedValueException $e) {
             $this->assertStringNotContainsString('limit', $e->getMessage());
         }
     }
@@ -103,7 +103,7 @@ final class MaxSizeTest extends TestCase
             try {
                 Brotli::decompress($s, $limit);
                 $this->fail("limit $limit accepted");
-            } catch (DecodeException $e) {
+            } catch (\UnexpectedValueException $e) {
                 $this->assertStringContainsString('limit', $e->getMessage());
             }
         }

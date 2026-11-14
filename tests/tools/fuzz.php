@@ -7,13 +7,20 @@
 //   php tests/tools/fuzz.php decode   [cases] [seed]   libbrotli streams (random quality, window, mode, block size, NPOSTFIX, NDIRECT,
 //                                                      flushes) damaged at random (bit flips, truncation, inserted or deleted bytes,
 //                                                      random bytes): Brotli::decompress() must return the same bytes as libbrotli, or
-//                                                      throw DecodeException exactly when libbrotli rejects the stream
+//                                                      throw \UnexpectedValueException exactly when libbrotli rejects the stream
+//
+//   php tests/tools/fuzz.php stream-decode [cases] [seed]   the same damaged streams, but valid ones too, through the streaming Decoder in random
+//                                                      chunks (including empty and 1-byte ones): same output, or an exception exactly when
+//                                                      Brotli::decompress() and libbrotli reject; with a random $maxSize half of the time
+//   php tests/tools/fuzz.php stream-encode [cases] [seed]   random inputs through the streaming Encoder in random chunks with random flush()
+//                                                      calls: the stream decodes with libbrotli, Brotli::decompress() and the Decoder; without
+//                                                      flush() it equals Brotli::compress()
 //
 // A mismatch is printed with the seed and case number; the stream is saved to the system temp directory.
 
 declare(strict_types=1);
 
-use Charm\Brotli\{Brotli, DecodeException};
+use Charm\Brotli\{Brotli, Decoder, Encoder};
 use Charm\Brotli\Tests\{Cli, Inputs};
 
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
@@ -201,7 +208,7 @@ if ($mode === 'compress') {
         $ref = Cli::decompress($s);
         try {
             $ours = Brotli::decompress($s);
-        } catch (DecodeException) {
+        } catch (\UnexpectedValueException) {
             $ours = null;
         }
         if ($ref === $ours) {
@@ -213,8 +220,141 @@ if ($mode === 'compress') {
         $what = $ref === null ? 'libbrotli rejects, we accept' : ($ours === null ? 'libbrotli accepts, we reject' : 'different output');
         echo "MISMATCH case $c (seed $seed, $kind): $what; saved ", save("$seed-$c.br", $s), "\n";
     }
+} elseif ($mode === 'stream-decode') {
+    $bases = [];
+    $streamed = static function (string $s, ?int $max): ?string {
+        $d = new Decoder($max);
+        $out = '';
+        $n = strlen($s);
+        try {
+            for ($i = 0; $i < $n;) {
+                $len = mt_rand(0, 3) === 0 ? mt_rand(0, 12) : mt_rand(1, 9000);
+                $out .= $d->decode(substr($s, $i, $len));
+                $i += $len;
+            }
+            return $out . $d->finish();
+        } catch (\UnexpectedValueException) {
+            return null;
+        }
+    };
+    for ($c = 1; $c <= $cases; $c++) {
+        if ($c === 1 || mt_rand(0, 24) === 0) {
+            $in = randomInput();
+            if (strlen($in) > 60000) {
+                $in = substr($in, 0, 60000);
+            }
+            $bases = [Cli::compress($in, randomParams()), $in];
+        }
+        $s = $bases[0];
+        $n = strlen($s);
+        $how = mt_rand(0, 7);
+        if ($n === 0) {
+            continue;
+        }
+        switch ($how) {
+            case 0: // intact
+                $kind = 'intact';
+                break;
+            case 1:
+            case 2:
+                for ($k = mt_rand(1, 3); $k--;) {
+                    $i = mt_rand(0, $n - 1);
+                    $s[$i] = chr(ord($s[$i]) ^ (1 << mt_rand(0, 7)));
+                }
+                $kind = 'flip';
+                break;
+            case 3:
+                $i = mt_rand(0, min($n, 40) - 1);
+                $s[$i] = chr(ord($s[$i]) ^ (1 << mt_rand(0, 7)));
+                $kind = 'flip-head';
+                break;
+            case 4:
+                $s = substr($s, 0, mt_rand(0, $n - 1));
+                $kind = 'truncate';
+                break;
+            case 5:
+                $s .= randomBytes(mt_rand(1, 20));
+                $kind = 'trailing';
+                break;
+            case 6:
+                $i = mt_rand(0, $n);
+                $s = substr($s, 0, $i) . chr(mt_rand(0, 255)) . substr($s, $i);
+                $kind = 'insert';
+                break;
+            default:
+                $i = mt_rand(0, $n - 1);
+                $s = substr($s, 0, $i) . substr($s, $i + 1);
+                $kind = 'delete';
+        }
+        $max = null;
+        if (mt_rand(0, 1) === 0) {
+            $max = $kind === 'intact' ? strlen($bases[1]) + mt_rand(-2, 2) : mt_rand(0, 70000);
+            $max = max(0, $max);
+        }
+        $ref = Cli::decompress($s);
+        if ($ref !== null && $max !== null && strlen($ref) > $max) {
+            $ref = null; // (the limit is a stricter rule than libbrotli's: compare with decompress() only)
+        }
+        $one = null;
+        try {
+            $one = Brotli::decompress($s, $max);
+        } catch (\UnexpectedValueException) {
+        }
+        $got = $streamed($s, $max);
+        if ($max === null && $one !== $ref) {
+            $bad++;
+            echo "MISMATCH case $c (seed $seed, $kind): decompress() differs from libbrotli; saved ", save("$seed-$c.br", $s), "\n";
+        } elseif ($got !== $one) {
+            $bad++;
+            $what = $one === null ? 'decompress() rejects, Decoder accepts' : ($got === null ? 'decompress() accepts, Decoder rejects' : 'different output');
+            echo "MISMATCH case $c (seed $seed, $kind, maxSize ", var_export($max, true), "): $what; saved ", save("$seed-$c.br", $s), "\n";
+        } else {
+            $key = $kind . ($one === null ? ': all reject' : ': all accept');
+            $stats[$key] = ($stats[$key] ?? 0) + 1;
+        }
+    }
+} elseif ($mode === 'stream-encode') {
+    for ($c = 1; $c <= $cases; $c++) {
+        $in = randomInput();
+        $n = strlen($in);
+        $flush = mt_rand(0, 1) === 0;
+        $e = new Encoder();
+        $br = '';
+        for ($i = 0; $i < $n;) {
+            $len = mt_rand(0, 4) === 0 ? mt_rand(0, 20) : mt_rand(1, 200000);
+            $br .= $e->encode(substr($in, $i, $len));
+            $i += $len;
+            if ($flush && mt_rand(0, 2) === 0) {
+                $br .= $e->flush();
+            }
+        }
+        $br .= $e->finish();
+        $ref = Cli::decompress($br);
+        if ($ref !== $in) {
+            $bad++;
+            echo "MISMATCH case $c (seed $seed): libbrotli ", $ref === null ? 'rejects' : 'decodes to other bytes', ' our stream; saved ', save("$seed-$c.br", $br), "\n";
+            continue;
+        }
+        $d = new Decoder();
+        $out = '';
+        foreach (str_split($br, mt_rand(1, 70000)) as $piece) {
+            $out .= $d->decode($piece);
+        }
+        $out .= $d->finish();
+        if ($out !== $in || Brotli::decompress($br) !== $in) {
+            $bad++;
+            echo "MISMATCH case $c (seed $seed): our decoders do not read our stream; saved ", save("$seed-$c.br", $br), "\n";
+        }
+        if (!$flush && $br !== Brotli::compress($in)) {
+            $bad++;
+            echo "MISMATCH case $c (seed $seed): the stream differs from compress(); saved ", save("$seed-$c.br", $br), "\n";
+        }
+        $stats[$flush ? 'with flush' : 'without flush'] = ($stats[$flush ? 'with flush' : 'without flush'] ?? 0) + 1;
+        $stats['bytes in'] = ($stats['bytes in'] ?? 0) + $n;
+        $stats['bytes out'] = ($stats['bytes out'] ?? 0) + strlen($br);
+    }
 } else {
-    fwrite(STDERR, "usage: php tests/tools/fuzz.php compress|decode [cases] [seed]\n");
+    fwrite(STDERR, "usage: php tests/tools/fuzz.php compress|decode|stream-decode|stream-encode [cases] [seed]\n");
     exit(2);
 }
 

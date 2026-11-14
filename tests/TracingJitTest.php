@@ -54,6 +54,42 @@ final class TracingJitTest extends TestCase
                     }
                 }
             }
+            // the streaming decoder and encoder (suspension inside a meta-block, flushes)
+            $enc = new \Charm\Brotli\Encoder();
+            $own = '';
+            \mt_srand(3);
+            foreach (\str_split($text, 40000) as $piece) {
+                $own .= $enc->encode($piece);
+                if (\mt_rand(0, 1) === 0) {
+                    $own .= $enc->flush();
+                }
+            }
+            $own .= $enc->finish();
+            foreach ([['own stream', $own, $text], ['own one-shot stream', $br, $text]] as [$label, $stream, $want]) {
+                foreach ([1000, 65536, 17] as $size) {
+                    $d = new \Charm\Brotli\Decoder();
+                    $got = '';
+                    foreach (\str_split($stream, $size) as $c) {
+                        $got .= $d->decode($c);
+                    }
+                    if ($got . $d->finish() !== $want) {
+                        echo "wrong output (streaming, $label, chunks of $size)\n";
+                        exit(1);
+                    }
+                }
+            }
+            foreach (['q5-html', 'q9-prose', 'flush333-q9', 'big-q11'] as $name) {
+                $want = \Charm\Brotli\Tests\Inputs::get($m[$name]['input']);
+                $d = new \Charm\Brotli\Decoder();
+                $got = '';
+                foreach (\str_split(\file_get_contents($argv[2] . "/$name.br"), 4999) as $c) {
+                    $got .= $d->decode($c);
+                }
+                if ($got . $d->finish() !== $want) {
+                    echo "wrong output (streaming, $name)\n";
+                    exit(1);
+                }
+            }
             echo "ok\n";
             PHP;
         $file = tempnam(sys_get_temp_dir(), 'brjit');

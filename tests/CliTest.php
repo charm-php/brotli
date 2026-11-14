@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Charm\Brotli\Tests;
 
-use Charm\Brotli\{Brotli, DecodeException};
+use Charm\Brotli\Brotli;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -88,7 +88,7 @@ final class CliTest extends TestCase
             try {
                 Brotli::decompress($bad);
                 $this->fail('accepted');
-            } catch (DecodeException) {
+            } catch (\UnexpectedValueException) {
                 $this->addToAssertionCount(1);
             }
         }
@@ -109,7 +109,7 @@ final class CliTest extends TestCase
             $ref = Cli::decompress($s);
             try {
                 $ours = Brotli::decompress($s);
-            } catch (DecodeException) {
+            } catch (\UnexpectedValueException) {
                 $ours = null;
             }
             if ($ref !== $ours) {

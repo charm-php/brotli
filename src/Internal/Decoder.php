@@ -22,6 +22,8 @@ use Charm\Brotli\DecodeException;
 final class Decoder
 {
     private const LINK = 1 << 40;
+    /** Bytes of input kept back (not decoded yet) when streaming: a command that needs more than this is retried from the last stop. */
+    private const SLACK = 4096;
 
     private const INS_BASE = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594];
     private const INS_BITS = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24];
@@ -49,8 +51,8 @@ final class Decoder
     private static array $rev8 = [];
     private static ?string $dictionary = null;
 
-    private string $src;
-    private int $len;
+    private string $src = '';
+    private int $len = 0;
     private int $bits = 0;
     private int $n = 0;
     private int $pos = 0;
@@ -68,10 +70,42 @@ final class Decoder
     /** @var array{int, int, int} */
     private array $bcBase = [0, 0, 0];
 
-    private function __construct(string $src)
+    // ---- state carried from one meta-block to the next
+    /** 0: stream header next, 1: meta-blocks, 2: the last meta-block is done, 3: the stream has ended */
+    private int $stage = 0;
+    private int $window = 0;
+    /** the output kept as history (the whole output for decode(); the tail of it, at least a window, when streaming) */
+    private string $hist = '';
+    /** bytes of output over the whole stream */
+    private int $total = 0;
+    /** set once an error is known to come from real input, not from reading past the end of the buffered input */
+    private bool $certain = false;
+
+    // ---- streaming
+    private bool $streaming;
+    /** input not yet consumed (from the byte holding the next bit to read) */
+    private string $buf = '';
+    /** bits of the first byte of $buf already consumed */
+    private int $skip = 0;
+    /** do not try again before the buffered input has this many bytes */
+    private int $retryAt = 0;
+    /** commands() stops at a command boundary once the input loaded reaches this byte (PHP_INT_MAX: never) */
+    private int $stop = \PHP_INT_MAX;
+    /** a meta-block suspended at a command boundary: locals of commands(), to continue it with more input */
+    private ?array $resume = null;
+    private bool $suspended = false;
+    /** fill() does not throw but sets $trunc (commands() checks it) */
+    private bool $soft = false;
+    private bool $trunc = false;
+    private bool $inCommands = false;
+    private int $resumeMlen = 0;
+    private bool $resumeLast = false;
+    /** the length of the suspended meta-block is already in $total */
+    private bool $counted = false;
+
+    private function __construct(private readonly ?int $maxSize, bool $streaming)
     {
-        $this->len = \strlen($src);
-        $this->src = $src . "\0\0\0\0\0\0\0\0";
+        $this->streaming = $streaming;
     }
 
     private static function init(): void
@@ -110,16 +144,140 @@ final class Decoder
         return self::$dictionary;
     }
 
+    /** Decodes one complete stream. */
     public static function decode(string $src, ?int $maxSize): string
     {
         self::init();
-        $d = new self($src);
-        return $d->run($maxSize);
+        $d = new self($maxSize, false);
+        $d->len = \strlen($src);
+        $d->src = $src . "\0\0\0\0\0\0\0\0";
+        while ($d->stage < 2) {
+            $d->unit();
+        }
+        $d->end();
+        return $d->hist;
+    }
+
+    /** An incremental decoder; $maxSize counts the output of the whole stream. */
+    public static function stream(?int $maxSize): self
+    {
+        self::init();
+        return new self($maxSize, true);
+    }
+
+    /**
+     * Adds input and returns the output of the meta-blocks it completed. A meta-block that cannot be decoded from the buffered input is
+     * tried again only once the buffered input has doubled, so the work stays linear.
+     */
+    public function push(string $chunk): string
+    {
+        if ($this->stage === 3) {
+            if ($chunk !== '') {
+                $this->fail('data after the end of the stream');
+            }
+            return '';
+        }
+        $this->buf .= $chunk;
+        $l = \strlen($this->buf);
+        if ($l === 0 || $l < $this->retryAt) {
+            return '';
+        }
+        return $this->pump(false);
+    }
+
+    /** Ends the input: decodes what is buffered and throws if the stream is not complete. */
+    public function finish(): string
+    {
+        if ($this->stage === 3) {
+            return '';
+        }
+        return $this->pump(true);
+    }
+
+    private function pump(bool $final): string
+    {
+        $this->len = \strlen($this->buf);
+        $this->src = $this->buf . "\0\0\0\0\0\0\0\0";
+        $this->bits = 0;
+        $this->n = 0;
+        $this->pos = 0;
+        $skip = $this->skip;
+        if ($skip > 0) {
+            $this->read($skip);
+        }
+        $this->suspended = false;
+        $this->stop = $final ? \PHP_INT_MAX : \max(0, $this->len - self::SLACK - 8);
+        $pieces = [];
+        $mark = \strlen($this->hist);
+        $commit = $skip;
+        $tried = false;
+        while ($this->stage < 3) {
+            $commit = ($this->pos << 3) - $this->n;
+            if ($commit >= ($this->len << 3) && $this->stage < 2) {
+                if ($final) {
+                    throw new Incomplete();
+                }
+                break;
+            }
+            $this->certain = false;
+            if ($this->stage < 2) {
+                try {
+                    $this->unit();
+                } catch (\Throwable $e) {
+                    if ($final || $this->certain || ($this->inCommands && !$e instanceof Incomplete)) {
+                        throw $e;
+                    }
+                    // (zero padding past the end of the input can make the stream look invalid: wait for more input)
+                    $tried = true;
+                    break;
+                }
+            }
+            // the output of this unit, and trimming of the history
+            $h = \strlen($this->hist);
+            if ($h > $mark) {
+                $pieces[] = \substr($this->hist, $mark);
+            }
+            $mark = $h;
+            $w = $this->window;
+            if ($h > $w + ($w > 65536 ? $w : 65536)) {
+                $this->hist = \substr($this->hist, -$w);
+                $mark = $w;
+            }
+            if ($this->suspended) {
+                // (a long meta-block, decoded as far as the input allows)
+                $commit = ($this->pos << 3) - $this->n;
+                $tried = true;
+                break;
+            }
+            if ($this->stage === 2) {
+                $commit = ($this->pos << 3) - $this->n;
+                try {
+                    $this->end();
+                } catch (\Throwable $e) {
+                    if ($final || $this->certain) {
+                        throw $e;
+                    }
+                    $tried = true;
+                    break;
+                }
+                $this->stage = 3;
+            }
+        }
+        if ($this->stage === 3) {
+            $this->buf = '';
+        } else {
+            $this->buf = \substr($this->buf, $commit >> 3);
+            $this->skip = $commit & 7;
+            $l = \strlen($this->buf);
+            $this->retryAt = $tried ? \max(2 * $l, $l + 1) : 0;
+        }
+        $this->src = '';
+        return \count($pieces) === 1 ? $pieces[0] : \implode('', $pieces);
     }
 
     private function fail(string $msg): never
     {
-        throw new DecodeException('Invalid Brotli stream: ' . $msg . '.');
+        throw new \UnexpectedValueException('Invalid Brotli stream: ' . $msg . '.');
     }
 
     private function fill(): void
@@ -127,7 +285,10 @@ final class Decoder
         if ($this->pos <= $this->len) {
             $this->bits |= \unpack('V', $this->src, $this->pos)[1] << $this->n;
         } elseif (($this->pos << 3) - $this->n > ($this->len << 3)) {
-            throw new DecodeException('Truncated Brotli stream.');
+            if (!$this->soft) {
+                throw new Incomplete();
+            }
+            $this->trunc = true;
         }
         $this->pos += 4;
         $this->n += 32;
@@ -168,7 +329,7 @@ final class Decoder
     {
         $consumed = ($this->pos << 3) - $this->n;
         if ($consumed > ($this->len << 3)) {
-            throw new DecodeException('Truncated Brotli stream.');
+            throw new Incomplete();
         }
         $pad = (-$consumed) & 7;
         if ($pad > 0 && $this->read($pad) !== 0) {
@@ -184,88 +345,141 @@ final class Decoder
         $this->n = 0;
     }
 
-    private function run(?int $maxSize): string
+    /** Decodes the stream header or one meta-block, from the bit position the reader is at. */
+    private function unit(): void
     {
-        $wbits = 16;
-        if ($this->read(1) !== 0) {
-            $nn = $this->read(3);
-            if ($nn !== 0) {
-                $wbits = 17 + $nn;
-            } else {
-                $m = $this->read(3);
-                if ($m === 1) {
-                    $this->fail('the large-window extension (WBITS escape 1) is not part of RFC 7932 and is not supported');
-                }
-                $wbits = $m !== 0 ? 8 + $m : 17;
-            }
-        }
-        $window = (1 << $wbits) - 16;
-
-        $out = '';
-        $total = 0;
-        for (;;) {
-            $last = $this->read(1);
-            if ($last === 1 && $this->read(1) === 1) {
-                break;
-            }
-            $nib = $this->read(2);
-            if ($nib === 3) {
-                if ($this->read(1) !== 0) {
-                    $this->fail('reserved bit set in a metadata block');
-                }
-                $sb = $this->read(2);
-                $skip = 0;
-                for ($i = 0; $i < $sb; $i++) {
-                    $b = $this->read(8);
-                    if ($b === 0 && $i === $sb - 1 && $sb > 1) {
-                        $this->fail('metadata length has a zero last byte');
+        if ($this->stage === 0) {
+            $wbits = 16;
+            if ($this->read(1) !== 0) {
+                $nn = $this->read(3);
+                if ($nn !== 0) {
+                    $wbits = 17 + $nn;
+                } else {
+                    $m = $this->read(3);
+                    if ($m === 1) {
+                        $this->fail('the large-window extension (WBITS escape 1) is not part of RFC 7932 and is not supported');
                     }
-                    $skip |= $b << (8 * $i);
+                    $wbits = $m !== 0 ? 8 + $m : 17;
                 }
-                if ($sb > 0) {
-                    $skip++;
-                }
-                $p = $this->align();
-                if ($p + $skip > $this->len) {
-                    throw new DecodeException('Truncated Brotli stream.');
-                }
-                $this->seek($p + $skip);
-                if ($last === 1) {
-                    break; // (libbrotli accepts a last meta-block that is metadata: the stream ends after it)
-                }
-                continue;
             }
-            $nibbles = 4 + $nib;
-            $mlen = $this->read(4 * $nibbles);
-            if ($nibbles > 4 && ($mlen >> (4 * ($nibbles - 1))) === 0) {
-                $this->fail('meta-block length has a zero last nibble');
-            }
-            $mlen++;
-            if ($maxSize !== null && $total + $mlen > $maxSize) {
-                throw new DecodeException("Brotli output would exceed the size limit of $maxSize bytes.");
-            }
-            if ($last === 0 && $this->read(1) === 1) {
-                $p = $this->align();
-                if ($p + $mlen > $this->len) {
-                    throw new DecodeException('Truncated Brotli stream.');
-                }
-                $out .= \substr($this->src, $p, $mlen);
-                $this->seek($p + $mlen);
-            } else {
-                $this->readHeader($mlen);
-                $out = $this->commands($mlen, $out, $window);
-            }
-            $total += $mlen;
-            if ($last === 1) {
-                break;
-            }
+            $this->check();
+            $this->window = (1 << $wbits) - 16;
+            $this->stage = 1;
+            return;
         }
 
+        if ($this->resume !== null) {
+            $this->finishBlock($this->resumeMlen, $this->resumeLast);
+            return;
+        }
+        $last = $this->read(1);
+        if ($last === 1 && $this->read(1) === 1) {
+            $this->check();
+            $this->stage = 2;
+            return;
+        }
+        $nib = $this->read(2);
+        if ($nib === 3) {
+            if ($this->read(1) !== 0) {
+                $this->fail('reserved bit set in a metadata block');
+            }
+            $sb = $this->read(2);
+            $skip = 0;
+            for ($i = 0; $i < $sb; $i++) {
+                $b = $this->read(8);
+                if ($b === 0 && $i === $sb - 1 && $sb > 1) {
+                    $this->fail('metadata length has a zero last byte');
+                }
+                $skip |= $b << (8 * $i);
+            }
+            if ($sb > 0) {
+                $skip++;
+            }
+            $p = $this->align();
+            if ($p + $skip > $this->len) {
+                throw new Incomplete();
+            }
+            $this->seek($p + $skip);
+            if ($last === 1) {
+                $this->stage = 2; // (libbrotli accepts a last meta-block that is metadata: the stream ends after it)
+            }
+            return;
+        }
+        $nibbles = 4 + $nib;
+        $mlen = $this->read(4 * $nibbles);
+        if ($nibbles > 4 && ($mlen >> (4 * ($nibbles - 1))) === 0) {
+            $this->fail('meta-block length has a zero last nibble');
+        }
+        $mlen++;
+        if ($this->maxSize !== null && $this->total + $mlen > $this->maxSize) {
+            $this->check();
+            $this->certain = true;
+            throw new \UnexpectedValueException("Brotli output would exceed the size limit of {$this->maxSize} bytes.");
+        }
+        if ($last === 0 && $this->read(1) === 1) {
+            $p = $this->align();
+            if ($p + $mlen > $this->len) {
+                throw new Incomplete();
+            }
+            $this->hist .= \substr($this->src, $p, $mlen);
+            $this->seek($p + $mlen);
+        } else {
+            $this->readHeader($mlen);
+            $this->resumeMlen = $mlen;
+            $this->resumeLast = $last === 1;
+            $this->finishBlock($mlen, $last === 1);
+            return;
+        }
+        $this->check();
+        $this->total += $mlen;
+        if ($last === 1) {
+            $this->stage = 2;
+        }
+    }
+
+    /** Decodes the commands of the current meta-block, or as many as the buffered input allows (then $resume is set). */
+    private function finishBlock(int $mlen, bool $last): void
+    {
+        $this->suspended = false;
+        $this->hist = $this->commands($mlen, $this->takeHist(), $this->window);
+        if (!$this->counted) {
+            $this->total += $mlen;
+            $this->counted = true;
+        }
+        if ($this->suspended) {
+            return;
+        }
+        $this->counted = false;
+        $this->resume = null;
+        if ($last) {
+            $this->stage = 2;
+        }
+    }
+
+    /** Throws Incomplete if what was just decoded used bytes beyond the end of the input (they were zero padding). */
+    private function check(): void
+    {
+        if (($this->pos << 3) - $this->n > ($this->len << 3)) {
+            throw new Incomplete();
+        }
+    }
+
+    private function takeHist(): string
+    {
+        $h = $this->hist;
+        $this->hist = '';
+        return $h;
+    }
+
+    /** Ends the stream: zero padding to a byte boundary, then nothing. */
+    private function end(): void
+    {
+        $this->check();
+        $this->certain = true;
         $p = $this->align();
         if ($p < $this->len) {
             $this->fail('data after the end of the stream');
         }
-        return $out;
     }
 
     /** NBLTYPES / NTREES style values: 1..256. */
@@ -624,10 +838,51 @@ final class Decoder
             $ring = $this->ringInit;
             $ri = $this->ringIdx;
         }
-        $outLen = \strlen($out);
         $remaining = $mlen;
+        if ($this->resume !== null) {
+            [$cntL, $cntI, $cntD, $typeL, $typeI, $typeD, $ring, $ri, $remaining, $this->type, $this->prev] = $this->resume;
+            $lb = $typeL << 6;
+            $lm = $modeOff[$typeL];
+            $cb = $cmdBase[$typeI];
+        }
+        $stop = $this->stop;
+        $outLen = \strlen($out);
+        $orig = $outLen;
+        // Streaming, near the end of the buffered input ($pos >= $stop): the output continues in $out while $base holds the history
+        // before that point ($bl bytes, $outLen counts both), and a snapshot is taken at every command. If the input runs out inside a
+        // command, decoding stops at the last snapshot with the finished commands kept, and continues when more input arrives.
+        $base = '';
+        $bl = 0;
 
+        $this->soft = $this->streaming;
+        $this->trunc = false;
+        $this->inCommands = true;
         while ($remaining > 0) {
+            if ($pos >= $stop) {
+                if (($pos << 3) - $n > ($len << 3)) {
+                    goto trunc; // (what was decoded last used zero padding: it is not finished)
+                }
+                if ($stop >= 0) {
+                    $base = $out;
+                    $out = '';
+                    $bl = $outLen;
+                    $stop = -1;
+                }
+                $sPos = $pos;
+                $sN = $n;
+                $sCntL = $cntL;
+                $sCntI = $cntI;
+                $sCntD = $cntD;
+                $sTypeL = $typeL;
+                $sTypeI = $typeI;
+                $sTypeD = $typeD;
+                $sRing = $ring;
+                $sRi = $ri;
+                $sRem = $remaining;
+                $sOut = $outLen;
+                $sType = $this->type;
+                $sPrev = $this->prev;
+            }
             // ---- command symbol
             if ($cntI === 0) {
                 $this->bits = $bits;
@@ -645,7 +900,7 @@ final class Decoder
                 if ($pos <= $len) {
                     $bits |= \unpack('V', $src, $pos)[1] << $n;
                 } elseif (($pos << 3) - $n > ($len << 3)) {
-                    throw new DecodeException('Truncated Brotli stream.');
+                    goto trunc;
                 }
                 $pos += 4;
                 $n += 32;
@@ -669,7 +924,7 @@ final class Decoder
                     if ($pos <= $len) {
                         $bits |= \unpack('V', $src, $pos)[1] << $n;
                     } elseif (($pos << 3) - $n > ($len << 3)) {
-                        throw new DecodeException('Truncated Brotli stream.');
+                        goto trunc;
                     }
                     $pos += 4;
                     $n += 32;
@@ -685,7 +940,7 @@ final class Decoder
                     if ($pos <= $len) {
                         $bits |= \unpack('V', $src, $pos)[1] << $n;
                     } elseif (($pos << 3) - $n > ($len << 3)) {
-                        throw new DecodeException('Truncated Brotli stream.');
+                        goto trunc;
                     }
                     $pos += 4;
                     $n += 32;
@@ -695,6 +950,9 @@ final class Decoder
                 $n -= $x;
             }
             if ($ins > $remaining) {
+                if (($pos << 3) - $n > ($len << 3)) {
+                    goto trunc;
+                }
                 $this->fail('insert length past the end of the meta-block');
             }
 
@@ -708,7 +966,7 @@ final class Decoder
                             if ($pos <= $len) {
                                 $bits |= \unpack('V', $src, $pos)[1] << $n;
                             } elseif (($pos << 3) - $n > ($len << 3)) {
-                                throw new DecodeException('Truncated Brotli stream.');
+                                goto trunc;
                             }
                             $pos += 4;
                             $n += 32;
@@ -726,8 +984,20 @@ final class Decoder
                     }
                     $outLen += $ins;
                 } else {
-                    $p1 = $outLen > 0 ? \ord($out[$outLen - 1]) : 0;
-                    $p2 = $outLen > 1 ? \ord($out[$outLen - 2]) : 0;
+                    $k = $outLen - $bl;
+                    if ($k > 1) {
+                        $p1 = \ord($out[$k - 1]);
+                        $p2 = \ord($out[$k - 2]);
+                    } elseif ($bl === 0) {
+                        $p1 = $k > 0 ? \ord($out[0]) : 0;
+                        $p2 = 0;
+                    } elseif ($k > 0) {
+                        $p1 = \ord($out[0]);
+                        $p2 = \ord($base[$bl - 1]);
+                    } else {
+                        $p1 = \ord($base[$bl - 1]);
+                        $p2 = $bl > 1 ? \ord($base[$bl - 2]) : 0;
+                    }
                     $left = $ins;
                     $outLen += $ins;
                     while ($left > 0) {
@@ -751,7 +1021,7 @@ final class Decoder
                                 if ($pos <= $len) {
                                     $bits |= \unpack('V', $src, $pos)[1] << $n;
                                 } elseif (($pos << 3) - $n > ($len << 3)) {
-                                    throw new DecodeException('Truncated Brotli stream.');
+                                    goto trunc;
                                 }
                                 $pos += 4;
                                 $n += 32;
@@ -796,7 +1066,7 @@ final class Decoder
                     if ($pos <= $len) {
                         $bits |= \unpack('V', $src, $pos)[1] << $n;
                     } elseif (($pos << 3) - $n > ($len << 3)) {
-                        throw new DecodeException('Truncated Brotli stream.');
+                        goto trunc;
                     }
                     $pos += 4;
                     $n += 32;
@@ -814,6 +1084,9 @@ final class Decoder
                 if ($dcode < 16) {
                     $d = $ring[($ri - $dIdx[$dcode]) & 3] + $dDelta[$dcode];
                     if ($d < 1) {
+                        if (($pos << 3) - $n > ($len << 3)) {
+                            goto trunc;
+                        }
                         $this->fail('invalid distance (last-distance code leads to a non-positive distance)');
                     }
                 } elseif ($dcode < 16 + $ndirect) {
@@ -825,7 +1098,7 @@ final class Decoder
                         if ($pos <= $len) {
                             $bits |= \unpack('V', $src, $pos)[1] << $n;
                         } elseif (($pos << 3) - $n > ($len << 3)) {
-                            throw new DecodeException('Truncated Brotli stream.');
+                            goto trunc;
                         }
                         $pos += 4;
                         $n += 32;
@@ -841,12 +1114,29 @@ final class Decoder
             $maxd = $outLen < $window ? $outLen : $window;
             if ($d <= $maxd) {
                 if ($copy > $remaining) {
+                    if (($pos << 3) - $n > ($len << 3)) {
+                        goto trunc;
+                    }
                     $this->fail('copy length past the end of the meta-block');
                 }
-                if ($d >= $copy) {
-                    $out .= \substr($out, $outLen - $d, $copy);
+                $q = $outLen - $d - $bl;
+                if ($q >= 0) {
+                    if ($d >= $copy) {
+                        $out .= \substr($out, $q, $copy);
+                    } else {
+                        $out .= \substr(\str_repeat(\substr($out, $q, $d), \intdiv($copy, $d) + 1), 0, $copy);
+                    }
                 } else {
-                    $out .= \substr(\str_repeat(\substr($out, $outLen - $d, $d), \intdiv($copy, $d) + 1), 0, $copy);
+                    // (the source starts in $base)
+                    $p = $outLen - $d;
+                    $la = $bl - $p;
+                    if ($la >= $copy) {
+                        $out .= \substr($base, $p, $copy);
+                    } elseif ($outLen - $bl >= $copy - $la) {
+                        $out .= \substr($base, $p, $la) . \substr($out, 0, $copy - $la);
+                    } else {
+                        $out .= \substr(\str_repeat(\substr($base, $p, $la) . $out, \intdiv($copy, $d) + 1), 0, $copy);
+                    }
                 }
                 $outLen += $copy;
                 $remaining -= $copy;
@@ -856,24 +1146,64 @@ final class Decoder
                 }
             } else {
                 if ($copy < 4 || $copy > 24) {
+                    if (($pos << 3) - $n > ($len << 3)) {
+                        goto trunc;
+                    }
                     $this->fail('invalid static dictionary reference length');
                 }
                 $wid = $d - $maxd - 1;
                 $nb = Tables::SIZE_BITS[$copy];
                 $tid = $wid >> $nb;
                 if ($tid >= 121) {
+                    if (($pos << 3) - $n > ($len << 3)) {
+                        goto trunc;
+                    }
                     $this->fail('invalid static dictionary transform');
                 }
                 $w = \substr(self::dictionary(), Tables::OFFSETS[$copy] + ($wid & ((1 << $nb) - 1)) * $copy, $copy);
                 $w = self::transform($w, $tid);
                 $wl = \strlen($w);
                 if ($wl > $remaining) {
+                    if (($pos << 3) - $n > ($len << 3)) {
+                        goto trunc;
+                    }
                     $this->fail('static dictionary word past the end of the meta-block');
                 }
                 $out .= $w;
                 $outLen += $wl;
                 $remaining -= $wl;
             }
+        }
+        if (($pos << 3) - $n > ($len << 3)) {
+            goto trunc;
+        }
+        if (!$this->trunc && ($pos << 3) - $n <= ($len << 3)) {
+            goto done;
+        }
+
+        trunc:
+        $this->soft = false;
+        $this->inCommands = false;
+        if ($stop !== -1) {
+            // (the input may be incomplete: put the history back as it was, to decode this meta-block again later)
+            $this->hist = \substr($out, 0, $orig);
+            throw new Incomplete();
+        }
+        // (out of input, or zero padding mistaken for input: stop at the last command that was finished)
+        $keep = $sOut - $bl;
+        $base .= \strlen($out) === $keep ? $out : \substr($out, 0, $keep);
+        $this->resume = [$sCntL, $sCntI, $sCntD, $sTypeL, $sTypeI, $sTypeD, $sRing, $sRi, $sRem, $sType, $sPrev];
+        $this->pos = $sPos;
+        $this->n = $sN;
+        $this->suspended = true;
+        return $base;
+
+        done:
+        $this->soft = false;
+        $this->inCommands = false;
+        if ($stop === -1) {
+            $base .= $out;
+            $out = $base;
         }
 
         $this->bits = $bits;
